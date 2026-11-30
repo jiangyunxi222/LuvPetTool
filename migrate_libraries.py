@@ -1,4 +1,4 @@
-"""Normalize legacy role catalogs for conversion by LovePetTool."""
+"""Normalize legacy role catalogs for conversion by LuvPetTool."""
 
 from collections import defaultdict
 from pathlib import Path
@@ -125,7 +125,7 @@ def merge_flags(item, old):
         item["aliasFlags"] = list(flags)
 
 
-def convert(folder, helper):
+def convert(folder, helper, *, legacy=True):
     panel = folder / "ControlPanel"
     if not (panel / "library.json").is_file():
         panel = folder / "Preview"
@@ -158,4 +158,4 @@ def convert(folder, helper):
     runtime = folder / "ControlPanel/web/vendor"
     if not runtime.is_dir():
         runtime = panel / "web/vendor"
-    return catalog, collect_files(folder, catalog, models, runtime)
+    return catalog, collect_files(folder, catalog, models, runtime, legacy=legacy)

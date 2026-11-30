@@ -1,4 +1,4 @@
-"""LovePetTool builds and verifies LovePet mobile role packages offline."""
+"""LuvPetTool builds and verifies LuvPet mobile role packages offline."""
 
 import argparse
 import hashlib
@@ -6,12 +6,18 @@ import json
 import math
 import re
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
 
 FORMAT = "bandorilovepet-role"
 VERSION = 1
+CONTROL_DIR = "LovePetControl/"
+CONTROL_MANIFEST = CONTROL_DIR + "manifest.json"
+CONTROL_VERSION = 3
+LEGACY_CONTROL_VERSION = 2
+VIEWER_META = hashlib.md5(b"config.mlve").hexdigest()
 MAX_BYTES = 2 * 1024**3
 JSON_LIMIT = 12 * 1024**2
 RUNTIME = {
@@ -71,15 +77,15 @@ def check_name(value, context, unique=None):
 
 
 def normalize_model(raw, modern, renames=None):
-    """Retain the fields LovePet's Cubism loaders actually read."""
+    """Retain the fields LuvPet's Cubism loaders actually read."""
     original = raw["FileReferences"] if modern else raw
     moc, textures, motion, file_key, idle, start, command = (
         ("Moc", "Textures", "Motions", "File", "Idle", "Start", "PostCommand") if modern else
         ("model", "textures", "motions", "file", "idle", "start", "post_command")
     )
-    groups = original.get(motion, {})
+    groups = original.get(motion) or {}
     texture_paths = list(original[textures])
-    startup = next(iter(groups.get(start, [])), {})
+    startup = next(iter(groups.get(start) or []), {})
     for index, path in re.findall(r"replace_tex (\d+) ([^;\s]+)", startup.get(command, "")):
         if int(index) < len(texture_paths):
             texture_paths[int(index)] = path
@@ -93,13 +99,38 @@ def normalize_model(raw, modern, renames=None):
     for optional in ("Physics", "Pose") if modern else ("physics", "pose"):
         if original.get(optional):
             refs[optional] = reference(original[optional])
-    idle_entry = next(iter(groups.get(idle, [])), {})
-    if idle_entry.get(file_key):
-        refs[motion] = {idle: [{file_key: reference(idle_entry[file_key])}]}
+    idle_rows = groups.get(idle) or (groups.get("idle") if modern else None) or []
+    idle_entry = next((row for row in idle_rows if isinstance(row, dict) and row.get(file_key)), None)
+    if idle_entry:
+        mapped = {file_key: reference(idle_entry[file_key])}
+        fades = ("FadeIn", "FadeOut", "FadeInTime", "FadeOutTime") if modern else ("fade_in", "fade_out")
+        mapped.update({key: idle_entry[key] for key in fades if key in idle_entry})
+        refs[motion] = {idle: [mapped]}
     result = {"Version": 3, "FileReferences": refs} if modern else refs
     controllers, lip = ("Controllers", "LipSync") if modern else ("controllers", "lip_sync")
-    if raw.get(controllers, {}).get(lip):
-        result[controllers] = {lip: raw[controllers][lip]}
+    lip_controller = (raw.get(controllers) or {}).get(lip)
+    if modern:
+        mouth_ids = list(dict.fromkeys(
+            param for group in raw.get("Groups") or []
+            if isinstance(group, dict) and group.get("Target") == "Parameter" and group.get("Name") == "LipSync"
+            and isinstance(group.get("Ids"), list)
+            for param in group["Ids"] if isinstance(param, str) and param.strip()
+        ))
+        if mouth_ids:
+            result["Groups"] = [{"Target": "Parameter", "Name": "LipSync", "Ids": mouth_ids}]
+            lip_controller = dict(lip_controller) if isinstance(lip_controller, dict) else {}
+            items = lip_controller.pop("Items", None) or lip_controller.pop("items", [])
+            matching = {}
+            for row in items:
+                if isinstance(row, dict):
+                    param = row.get("Parameter") or row.get("Id") or row.get("id")
+                    if param in mouth_ids:
+                        matching.setdefault(param, []).append(row)
+            lip_controller["Items"] = [row for param in mouth_ids for row in matching.get(
+                param, [{"Id": param, "Input": 0, "Min": 0.0, "Max": 1.0}])]
+            lip_controller.setdefault("Enabled", True)
+    if lip_controller:
+        result[controllers] = {lip: lip_controller}
     return result
 
 
@@ -170,7 +201,7 @@ def referenced_assets(catalog, models):
         check_name(voice.get("caption"), "语音字幕")
 
 
-def collect_files(root, catalog, models, runtime_folder=None):
+def collect_files(root, catalog, models, runtime_folder=None, *, legacy=False):
     root = Path(root).resolve()
     files = {"catalog.json": json_bytes(catalog)}
     for name, model in models.items():
@@ -185,13 +216,14 @@ def collect_files(root, catalog, models, runtime_folder=None):
         if not path.is_relative_to(root) or not path.is_file():
             raise ValueError(f"找不到资源 {name}")
         files[name] = path
-    names = list(RUNTIME) if any(not item["cubism3"] for item in catalog["costumes"]) else [next(iter(RUNTIME))]
-    runtime_folder = Path(runtime_folder).resolve() if runtime_folder else root / "runtime"
-    for name in names:
-        path = (runtime_folder / Path(name).name).resolve()
-        if not path.is_relative_to(runtime_folder) or not path.is_file() or path.stat().st_size > 512_000 or digest(path) != RUNTIME[name]:
-            raise ValueError(f"缺少已支持的 Live2D 运行库，或其版本不符 {name}")
-        files[name] = path
+    if legacy:
+        names = list(RUNTIME) if any(not item["cubism3"] for item in catalog["costumes"]) else [next(iter(RUNTIME))]
+        runtime_folder = Path(runtime_folder).resolve() if runtime_folder else root / "runtime"
+        for name in names:
+            path = (runtime_folder / Path(name).name).resolve()
+            if not path.is_relative_to(runtime_folder) or not path.is_file() or path.stat().st_size > 512_000 or digest(path) != RUNTIME[name]:
+                raise ValueError(f"缺少已支持的 Live2D 运行库，或其版本不符 {name}")
+            files[name] = path
     return files
 
 
@@ -202,12 +234,68 @@ def digest(value):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def pack(files, output):
+def control_files(files):
+    catalog = json.loads(files["catalog.json"])
+    models = {row["file"]: json.loads(files[row["file"]]) for row in catalog["costumes"]}
+    base = set(models)
+    for row in catalog["costumes"]:
+        base.update(name for name, _ in model_assets(models[row["file"]], row["cubism3"]))
+    payload = {name: data for name, data in files.items() if name in base}
+    for name, data in files.items():
+        if name.startswith("assets/") and name not in base:
+            payload[CONTROL_DIR + name] = data
+    tracks = [*catalog["voices"], *(track for outfit in catalog["costumes"] for kind in ("actions", "expressions")
+                                    for track in outfit[kind])]
+    for track in tracks:
+        if track.get("file") and track["file"] not in base:
+            track["file"] = CONTROL_DIR + track["file"]
+    payload[CONTROL_DIR + "catalog.json"] = json_bytes(catalog)
+    costumes = [{"name": outfit["name"], "path": outfit["file"]} for outfit in catalog["costumes"]]
+    package_id = str(int(hashlib.sha256(catalog["id"].encode()).hexdigest()[:15], 16))
+    payload[VIEWER_META] = json_bytes({"type": "STD2_0", "id": package_id, "name": catalog["name"],
+        "encrypt": "false", "version": "1.0", "list": [{"id": "", "character": catalog["name"],
+        "avatar": "", "costume": costumes}]})
+    return payload
+
+
+def pack_workshop(files, output, preview):
+    if preview is None:
+        raise ValueError("导出通用 WPK 需要一张 PNG 或 JPG 封面。")
+    if isinstance(preview, Path):
+        if preview.stat().st_size > JSON_LIMIT:
+            raise ValueError("WPK 封面超过 12 MiB。")
+        preview = preview.read_bytes()
+    if len(preview) > JSON_LIMIT:
+        raise ValueError("WPK 封面超过 12 MiB。")
+    if preview.startswith(b"\x89PNG\r\n\x1a\n"):
+        cover = "preview.png"
+    elif preview.startswith(b"\xff\xd8\xff"):
+        cover = "preview.jpg"
+    else:
+        raise ValueError("WPK 封面必须是 PNG 或 JPG。")
+    catalog = json.loads(files[CONTROL_DIR + "catalog.json"])
+    # Keep one stable ID per role while avoiding collisions with legacy WPK imports.
+    identity = uuid.uuid5(uuid.NAMESPACE_URL, "https://lovepet/workshop/" + catalog["id"])
+    item = str(10**18 + (identity.int & ((1 << 59) - 1)))
+    lpk = item + ".lpk"
+    config = {"lpkFile": lpk, "file": "", "previewFile": cover, "fileId": item, "type": 0, "stereoMode": 0,
+              "title": catalog["name"], "author": "", "description": "", "metaData": str(identity)}
+    prefix = item + "/"
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder) / lpk
+        write_archive(base, {name: data for name, data in files.items() if not name.startswith(CONTROL_DIR)})
+        # Match EX Studio's order and storage for the three members Android ViewerEX reads.
+        workshop = {prefix + cover: preview, prefix + lpk: base, prefix + "config.json": json_bytes(config)}
+        controls = {prefix + name: data for name, data in files.items() if name.startswith(CONTROL_DIR)}
+        write_archive(output, {**workshop, **controls}, stored=workshop)
+
+
+def pack(files, output, *, split=False, preview=None):
     output = Path(output)
     suffix = output.suffix.lower()
     if suffix not in {".zip", ".lpk", ".wpk"}:
         raise ValueError("输出格式请选择 ZIP、LPK 或 WPK")
-    if suffix == ".wpk":
+    if not split and suffix == ".wpk":
         catalog = json.loads(files["catalog.json"])
         filename = catalog["id"] + ".lpk"
         with tempfile.TemporaryDirectory() as folder:
@@ -215,7 +303,12 @@ def pack(files, output):
             pack(files, embedded)
             write_archive(output, {"config.json": json_bytes({"title": catalog["name"], "lpkFile": filename}), filename: embedded})
         return
-    if suffix == ".lpk":
+    if split:
+        if CONTROL_DIR + "catalog.json" not in files:
+            files = control_files(files)
+        else:
+            files = {name: data for name, data in files.items() if not name.startswith(CONTROL_DIR + "runtime/")}
+    elif suffix == ".lpk":
         catalog = json.loads(files["catalog.json"])
         costumes = [{"name": outfit["name"], "path": outfit["file"]} for outfit in catalog["costumes"]]
         metadata = {"type": "STD2_0", "encrypt": False, "id": catalog["id"], "name": catalog["name"],
@@ -227,23 +320,29 @@ def pack(files, output):
     if size > MAX_BYTES:
         raise ValueError("角色包解压后超过 2 GB")
     hashes = {name: digest(files[name]) for name in sorted(files)}
-    manifest = json_bytes({"format": FORMAT, "version": VERSION, "files_sha256": hashes})
+    manifest = json_bytes({"format": FORMAT, "version": CONTROL_VERSION if split else VERSION, "files_sha256": hashes})
     if len(manifest) > JSON_LIMIT or any(len(value) > JSON_LIMIT for value in files.values() if isinstance(value, bytes)):
         raise ValueError("角色包索引或模型 JSON 过大")
-    write_archive(output, {"manifest.json": manifest, **{name: files[name] for name in hashes}})
+    payload = {CONTROL_MANIFEST if split else "manifest.json": manifest, **{name: files[name] for name in hashes}}
+    if split and suffix == ".wpk":
+        pack_workshop(payload, output, preview)
+    else:
+        write_archive(output, payload)
 
 
-def write_archive(output, files):
+def write_archive(output, files, *, stored=()):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".partial", delete=False) as handle:
         temporary = Path(handle.name)
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             for name, data in files.items():
+                compression = zipfile.ZIP_STORED if name in stored else zipfile.ZIP_DEFLATED
                 if isinstance(data, bytes):
-                    archive.writestr(name, data)
+                    archive.writestr(name, data, compress_type=compression)
                 else:
-                    compression = zipfile.ZIP_STORED if extension(name) in IMAGE | {"mp3", "m4a", "ogg", "flac", "lpk"} else zipfile.ZIP_DEFLATED
+                    if extension(name) in IMAGE | {"mp3", "m4a", "ogg", "flac", "lpk"}:
+                        compression = zipfile.ZIP_STORED
                     archive.write(data, name, compress_type=compression, compresslevel=3)
         if temporary.stat().st_size > MAX_BYTES:
             raise ValueError("ZIP 文件超过 2 GB")
@@ -259,6 +358,10 @@ def verify(path):
 
 
 def verify_archive(archive, suffix):
+    if suffix in {".zip", ".lpk"}:
+        from viewer_formats import is_portable_archive, verify_portable
+        if is_portable_archive(archive.namelist()):
+            return verify_portable(archive, lpk=suffix == ".lpk")
     members = [item for item in archive.infolist() if not item.is_dir()]
     names = [safe(item.filename) for item in members]
     if len(names) > 20_000 or len({name.lower() for name in names}) != len(names) or sum(item.file_size for item in members) > MAX_BYTES:
@@ -267,36 +370,70 @@ def verify_archive(archive, suffix):
         if archive.getinfo(name).file_size > JSON_LIMIT:
             raise ValueError(f"模型 JSON 过大 {name}")
         return json.loads(archive.read(name).decode("utf-8-sig"))
-    manifest = load("manifest.json")
-    if manifest.get("format") != FORMAT or type(manifest.get("version")) is not int or manifest["version"] != VERSION:
+    split = CONTROL_MANIFEST in names
+    prefix = CONTROL_DIR if split else ""
+    manifest_name = prefix + "manifest.json"
+    catalog_name = prefix + "catalog.json"
+    manifest = load(manifest_name)
+    version = manifest.get("version")
+    if split and manifest.get("format") == FORMAT:
+        from viewer_formats import WORKSHOP_CONTROL_VERSION, verify_workshop_controls
+        if type(version) is int and version == WORKSHOP_CONTROL_VERSION:
+            return verify_workshop_controls(archive, manifest)
+    supported = (LEGACY_CONTROL_VERSION, CONTROL_VERSION) if split else (VERSION,)
+    if manifest.get("format") != FORMAT or type(version) is not int or version not in supported:
         raise ValueError("不是支持的手机版角色包")
     hashes = manifest["files_sha256"]
-    if set(names) != set(hashes) | {"manifest.json"} or "manifest.json" in hashes:
+    if set(names) != set(hashes) | {manifest_name} or manifest_name in hashes:
         raise ValueError("ZIP 内容与 SHA-256 清单不一致")
-    catalog = load("catalog.json")
+    catalog = load(catalog_name)
     container = set()
-    if suffix == ".lpk":
+    if split:
+        config = load(VIEWER_META)
+        if (config.get("type") != "STD2_0" or config.get("encrypt") != "false"
+                or [path["path"] for role in config["list"] for path in role["costume"]]
+                != [item["file"] for item in catalog["costumes"]]):
+            raise ValueError("双应用包的 LPK 衣装入口无效")
+        container.add(VIEWER_META)
+    elif suffix == ".lpk":
         config = load("config.mlve")
         if config.get("type") != "STD2_0" or config.get("encrypt") is not False:
             raise ValueError("手机版 LPK 的容器配置无效")
         container.add("config.mlve")
     models = {item["file"]: load(item["file"]) for item in catalog["costumes"]}
+    base = {name for item in catalog["costumes"] for name, _ in model_assets(models[item["file"]], item["cubism3"])}
     for file, endings in referenced_assets(catalog, models):
-        if file not in hashes or not file.startswith("assets/") or extension(file) not in endings:
+        directory = "assets/" if not split or file in base else CONTROL_DIR + "assets/"
+        if file not in hashes or not file.startswith(directory) or extension(file) not in endings:
             raise ValueError(f"缺少引用资源或格式错误 {file}")
-    if not catalog["costumes"] or "runtime/live2dcubismcore.min.js" not in hashes:
-        raise ValueError("缺少 Live2D 运行库或衣装")
-    if any(not item["cubism3"] for item in catalog["costumes"]) and "runtime/live2d.min.js" not in hashes:
-        raise ValueError("缺少 Cubism 2 运行库")
+    if not catalog["costumes"]:
+        raise ValueError("角色包至少需要一件衣装")
+    runtime = {}
+    if version < CONTROL_VERSION:
+        if prefix + "runtime/live2dcubismcore.min.js" not in hashes:
+            raise ValueError("旧版角色包缺少 Live2D 运行库")
+        if any(not item["cubism3"] for item in catalog["costumes"]) and prefix + "runtime/live2d.min.js" not in hashes:
+            raise ValueError("缺少 Cubism 2 运行库")
+        runtime = {prefix + name: digest for name, digest in RUNTIME.items()}
     for name, expected in hashes.items():
-        if name not in {"catalog.json", *models, *RUNTIME, *container} and not (name.startswith("assets/") and extension(name) in ASSETS):
+        asset = (name.startswith("assets/") and (not split or name in base)) or (split and name.startswith(CONTROL_DIR + "assets/"))
+        if name not in {catalog_name, *models, *runtime, *container} and not (asset and extension(name) in ASSETS):
             raise ValueError(f"角色包内不允许此文件 {name}")
-        if name in RUNTIME and (RUNTIME[name] != expected or archive.getinfo(name).file_size > 512_000):
+        if name in runtime and (runtime[name] != expected or archive.getinfo(name).file_size > 512_000):
             raise ValueError(f"不支持的 Live2D 运行库 {name}")
         with archive.open(name) as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError(f"文件校验失败 {name}")
     return catalog
+
+
+def describe_catalog(catalog):
+    if catalog.get("format") == "lovepet-portable":
+        return (f"{catalog['name']} · LuvPet 分享包 · {catalog['costumes']} 件衣装 · "
+                f"{catalog['uploadedVoices']} 条上传语音 · {catalog['performances']} 组演出 · {catalog['wallpapers']} 份壁纸")
+    if catalog.get("nativeWorkshop"):
+        return f"{catalog['name']} · 保留工坊触控"
+    return f"{catalog['name']} · {len(catalog['costumes'])} 件衣装 · {len(catalog['voices'])} 条语音"
 
 
 def named_file(path, suffix, kind):
@@ -346,7 +483,7 @@ def folder_items(root, directory, suffixes, kind, prefix):
     return result
 
 
-def from_folder(root, runtime=None):
+def from_folder(root, runtime=None, *, legacy=False):
     root = Path(root).resolve()
     role = read_json(root / "role.json")
     catalog = {key: role[key] for key in ("id", "game", "group", "name")}
@@ -372,52 +509,113 @@ def from_folder(root, runtime=None):
                 if not directory.is_dir() or directory.name not in outfit_ids:
                     raise ValueError(f"素材目录未对应任何衣装 {directory.relative_to(root)}")
     catalog["voices"] = folder_items(root, "assets/voices", tuple("." + name for name in sorted(AUDIO)), "voice", "voice_")
-    return catalog, collect_files(root, catalog, models, runtime)
+    return catalog, collect_files(root, catalog, models, runtime, legacy=legacy)
 
 
-def build(source, output=None, runtime=None):
+def build(source, output=None, runtime=None, *, split=True, preview=None):
     source = Path(source).resolve()
     output = Path(output).resolve() if output else source.parent / (source.name + ".zip")
-    catalog, files = from_folder(source, runtime)
-    pack(files, output)
+    catalog, files = from_folder(source, runtime, legacy=not split)
+    if split and output.suffix.lower() == ".wpk" and preview is None:
+        preview = next((source / name for name in ("preview.png", "preview.jpg") if (source / name).is_file()), None)
+    pack(files, output, split=split, preview=preview)
+    if split:
+        catalog = verify(output)
     return output, catalog
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command")
-    create = sub.add_parser("pack", help="按文件夹规则生成单角色 ZIP、LPK 或 WPK")
+    create = sub.add_parser("pack", help="按文件夹规则生成单角色 WPK 或 LPK")
     create.add_argument("source", type=Path)
     create.add_argument("output", type=Path, nargs="?")
-    create.add_argument("--runtime", type=Path, help="集中存放 Live2D 运行库的目录")
+    create.add_argument("--runtime", type=Path, help=argparse.SUPPRESS)
+    create.add_argument("--split-control", action="store_true", help=argparse.SUPPRESS)
+    create.add_argument("--preview", type=Path, help="通用 WPK 使用的 PNG 或 JPG 封面")
     check = sub.add_parser("verify", help="验证手机版角色包")
     check.add_argument("source", type=Path)
-    inspect = sub.add_parser("inspect", help="识别 ZIP、LPK 或 WPK 的格式和内容")
+    inspect = sub.add_parser("inspect", help="识别 WPK 或 LPK 的格式和内容")
     inspect.add_argument("source", type=Path)
-    convert = sub.add_parser("convert", help="转换 ZIP、LPK 或 WPK")
+    convert = sub.add_parser("convert", help="转换 WPK 或 LPK")
     convert.add_argument("source", type=Path)
     convert.add_argument("output", type=Path)
-    convert.add_argument("--runtime", type=Path, help="第三方 LPK/WPK 转手机版时使用的运行库目录")
+    convert.add_argument("--runtime", type=Path, help=argparse.SUPPRESS)
+    convert.add_argument("--split-control", action="store_true", help=argparse.SUPPRESS)
+    convert.add_argument("--preview", type=Path, help="通用 WPK 使用的 PNG 或 JPG 封面")
+    convert.add_argument("--controls", type=Path, help="工坊 WPK 的自定义 LuvPet 控制 JSON")
+    convert.add_argument("--layers", type=Path, help="含 layers.json 和 assets/layers/ 的图层目录")
+    workshop = sub.add_parser("workshop-base", help="把原生 ViewerEX LPK 与封面打包为 WPK")
+    workshop.add_argument("source", type=Path)
+    workshop.add_argument("output", type=Path)
+    workshop.add_argument("--preview", type=Path, required=True)
+    workshop.add_argument("--title")
+    project = sub.add_parser("project-base", help="把 Cubism 源模型和封面制作成原生 WPK")
+    project.add_argument("source", type=Path)
+    project.add_argument("output", type=Path)
+    project.add_argument("--preview", type=Path)
+    project.add_argument("--title")
+    project.add_argument("--native-wpk", action="store_true", help="从 Cubism 工程生成原生工坊底包")
+    project.add_argument("--cover-source", choices=("camera", "file"), help="指定归档顺序，camera 为封面在前，file 为模型在前")
+    project.add_argument("--author")
+    project.add_argument("--description-file", type=Path, help="使用 UTF-8 工坊介绍文本")
+    project.add_argument("--exstudio-recipe", type=Path, help="使用同一 EX Studio 导出的标识、名称和文件时间对照校验")
+    strip = sub.add_parser("strip-control", help="从双应用包导出通用底包")
+    strip.add_argument("source", type=Path)
+    strip.add_argument("output", type=Path)
     args = parser.parse_args()
     if not args.command:
         from windows_app import launch
         launch()
         return
     try:
+        destination = getattr(args, "output", None)
+        if (args.command not in {"pack", "project-base"} and args.source.suffix.lower() not in {".wpk", ".lpk"}
+                or destination is not None and destination.suffix.lower() not in {".wpk", ".lpk"}):
+            raise ValueError("请选择 WPK 或 LPK")
         if args.command == "inspect":
             from viewer_formats import inspect_source
             print(json.dumps(inspect_source(args.source), ensure_ascii=False, indent=2))
             return
         if args.command == "convert":
-            from viewer_formats import convert_package
-            catalog = convert_package(args.source, args.output, args.runtime)
+            from viewer_formats import convert_package, load_layer_project
+            layers = load_layer_project(args.layers) if args.layers else None
+            catalog = convert_package(args.source, args.output, preview=args.preview, controls=args.controls, layers=layers)
             print(f"已转换 {args.output.resolve()}")
+        elif args.command == "workshop-base":
+            from viewer_formats import create_workshop_base
+            print(f"已制作 {create_workshop_base(args.source, args.output, args.preview, args.title)}")
+            return
+        elif args.command == "project-base":
+            from viewer_formats import create_workshop_project
+            recipe = read_json(args.exstudio_recipe) if args.exstudio_recipe else None
+            details = {}
+            if args.author is not None:
+                details["author"] = args.author
+            if args.description_file:
+                if args.description_file.stat().st_size > 32_000:
+                    raise ValueError("工坊介绍文件过大")
+                details["description"] = args.description_file.read_text(encoding="utf-8-sig")
+            if args.cover_source:
+                details["preview_first"] = args.cover_source == "camera"
+            if recipe is not None and details:
+                raise ValueError("对照导出请在对照文件里指定作者、介绍和封面顺序")
+            export = create_workshop_project(args.source, args.output, args.preview, args.title,
+                                             exstudio_recipe=recipe, native_workshop=args.native_wpk, workshop_details=details)
+            print(f"已制作 {export}")
+            return
         elif args.command == "pack":
-            path, catalog = build(args.source, args.output, args.runtime)
-            print(f"已成包 {path}")
+            from viewer_formats import create_authored_package
+            output = args.output or args.source.with_suffix(".wpk")
+            print(f"已成包 {create_authored_package(args.source, output, args.preview)}")
+            return
+        elif args.command == "strip-control":
+            from viewer_formats import strip_control
+            print(f"已导出 {strip_control(args.source, args.output)}")
+            return
         else:
             catalog = verify(args.source)
-        print(f"{catalog['name']} · {len(catalog['costumes'])} 件衣装 · {len(catalog['voices'])} 条语音")
+        print(describe_catalog(catalog))
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"{error}\n")
 

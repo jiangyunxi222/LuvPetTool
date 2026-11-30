@@ -1,0 +1,8 @@
+{
+  "name": "luvpet-tool",
+  "productName": "LuvPetTool",
+  "version": "1.0.1",
+  "private": true,
+  "main": "desktop/main.cjs",
+  "scripts": { "start": "electron ." }
+}

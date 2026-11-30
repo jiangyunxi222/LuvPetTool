@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'">
+  <title>LuvPet · 制作工具</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="brand.svg" alt=""><span>LuvPetTool</span></div>
+    <div class="actions"><button id="copy-mcp-config">复制 MCP 配置</button><button id="open-folder">素材文件夹</button><button id="open-source" class="primary">打开模型或角色包</button></div>
+  </header>
+  <main>
+    <section class="project panel" aria-label="来源">
+      <div class="identity"><b id="project-title">选择来源</b><span id="project-path">模型 JSON、工坊 WPK、标准 LPK 或角色素材文件夹</span></div>
+      <button id="inspect" disabled>包信息</button>
+    </section>
+    <section id="workspace" class="panel" aria-label="原生工坊编辑" hidden>
+      <div class="editor-heading">
+        <div class="tabs" role="group" aria-label="编辑内容">
+          <button id="motion-tab" aria-pressed="true">动作事件</button>
+          <button id="hit-tab" aria-pressed="false">触控区域</button>
+        </div>
+        <label class="model-picker">模型 <select id="model"></select></label>
+      </div>
+      <details id="spine-intimacy" class="spine-settings" hidden>
+        <summary>好感度系统</summary>
+        <form id="intimacy-form">
+          <div class="fields">
+            <label class="wide flag"><input name="enabled" type="checkbox">启用好感度</label>
+            <label>初始值<input name="init_value" type="number" step="1" required></label>
+            <label>每日奖励上限<input name="bonus_limit" type="number" step="1" min="-1" placeholder="-1 为不限" required></label>
+            <label>最小值<input name="min_value" type="number" step="1" required></label>
+            <label>最大值<input name="max_value" type="number" step="1" required></label>
+            <label>激活奖励（每分钟）<input name="bonus_active" type="number" step="1" required></label>
+            <label>非激活奖励（每分钟）<input name="bonus_inactive" type="number" step="1" required></label>
+          </div>
+          <div class="actions form-actions"><button type="submit">使用好感度设置</button></div>
+        </form>
+      </details>
+      <details id="spine-slot-colors" class="spine-settings" hidden>
+        <summary>插槽颜色</summary>
+        <form id="slot-color-form">
+          <div class="actions slot-color-toolbar">
+            <label class="flag"><input name="enabled" type="checkbox">启用插槽颜色</label>
+            <button id="add-slot-color" type="button">添加颜色项</button>
+          </div>
+          <div id="slot-color-items" class="slot-setting-items"></div>
+          <div class="actions form-actions"><button type="submit">使用颜色设置</button></div>
+        </form>
+      </details>
+      <details id="spine-slot-opacity" class="spine-settings" hidden>
+        <summary>插槽透明度</summary>
+        <form id="slot-opacity-form">
+          <div class="actions slot-color-toolbar">
+            <label class="flag"><input name="enabled" type="checkbox">启用插槽透明度</label>
+            <button id="add-slot-opacity" type="button">添加透明度项</button>
+          </div>
+          <div id="slot-opacity-items" class="slot-setting-items"></div>
+          <div class="actions form-actions"><button type="submit">使用透明度设置</button></div>
+        </form>
+      </details>
+      <details id="cubism-controllers" class="spine-settings" hidden>
+        <summary>Cubism 控制器</summary>
+        <form id="cubism-controller-form">
+          <div class="actions slot-color-toolbar">
+            <label class="model-picker">控制器
+              <select name="controller">
+                <option value="ParamValue">参数值</option>
+                <option value="ParamLoop">参数循环</option>
+                <option value="ParamHit">触控拖动</option>
+                <option value="ParamTrigger">参数触发</option>
+                <option value="AreaTrigger">区域触发</option>
+                <option value="PartOpacity">部件透明度</option>
+                <option value="ArtmeshOpacity">网格透明度</option>
+                <option value="ArtmeshColor">网格颜色</option>
+              </select>
+            </label>
+            <label class="flag"><input name="enabled" type="checkbox">启用</label>
+            <button id="add-cubism-control" type="button">添加设置项</button>
+          </div>
+          <div id="cubism-controller-items" class="slot-setting-items"></div>
+          <datalist id="cubism-touch-areas"></datalist>
+          <div class="actions form-actions"><button type="submit">使用控制器设置</button></div>
+        </form>
+      </details>
+      <div class="editor">
+        <div class="items-pane">
+          <div class="tools"><input id="search" type="search" placeholder="搜索" aria-label="搜索当前列表"><button id="add">添加</button></div>
+          <ul id="items" aria-label="编辑列表"></ul>
+        </div>
+        <form id="detail">
+          <p id="detail-empty">选择左侧条目进行编辑。</p>
+          <div id="fields" class="fields"></div>
+          <div id="form-actions" class="actions form-actions" hidden>
+            <div id="event-order" class="actions event-order" role="group" aria-label="动作组内顺序" hidden>
+              <button id="event-earlier" type="button">上移</button>
+              <button id="event-later" type="button">下移</button>
+            </div>
+            <button id="remove" type="button">移除条目</button><button class="primary" type="submit">使用改动</button>
+          </div>
+        </form>
+      </div>
+    </section>
+    <section id="delivery" class="panel" aria-label="导出选项" hidden>
+      <h1>工坊底包</h1>
+      <div class="actions export-actions">
+        <button data-option="preview">选择封面</button><span data-choice="preview"></span>
+        <button id="export-lpk">导出 LPK</button><button id="export-base" class="primary">导出工坊 WPK</button>
+      </div>
+    </section>
+    <section id="extension" class="panel" aria-label="LuvPetConfig" hidden>
+      <h1>LuvPetConfig</h1>
+      <div class="options">
+        <div><button data-option="controls">控制配置</button><span data-choice="controls"></span></div>
+        <div><button data-option="layers">图层项目</button><span data-choice="layers"></span></div>
+        <button id="export-extension">导出配置副本</button>
+      </div>
+    </section>
+    <p role="status" id="status"></p>
+  </main>
+  <template id="slot-color-item">
+    <fieldset class="spine-event-fields slot-color-item">
+      <legend>颜色项</legend>
+      <div class="fields">
+        <label>名称<input name="presetName" required></label>
+        <label>显示名称<input name="presetText"></label>
+        <label>插槽 ID（每行一个）<textarea name="slotIds" rows="2" required></textarea></label>
+        <label data-slot-picker>从模型选择插槽<select><option value="">选择插槽</option></select></label>
+        <label data-initial-color>初始颜色<input name="initialColor" type="color"></label>
+        <label data-initial-opacity hidden>初始不透明度（%）<input name="initialOpacity" type="number" min="0" max="100" step="any" disabled></label>
+        <label class="flag"><input name="presetHidden" type="checkbox">隐藏控制项</label>
+      </div>
+      <div class="slot-color-palette">
+        <div class="actions slot-color-toolbar">
+          <span>色板</span>
+          <button data-add-color type="button">添加色板颜色</button>
+        </div>
+        <div data-palette></div>
+        <p class="field-note" data-palette-note hidden>初始颜色未匹配色板时，使用第一项颜色。</p>
+      </div>
+      <div class="actions form-actions"><button data-remove-preset type="button">移除颜色项</button></div>
+    </fieldset>
+  </template>
+  <template id="slot-color-choice">
+    <div class="fields slot-color-choice">
+      <label>名称<input name="colorName"></label>
+      <label>颜色<input name="colorValue" type="color"></label>
+      <div class="actions">
+        <button data-use-color type="button">设为初始</button>
+        <button data-earlier type="button" aria-label="将此颜色上移">上移</button>
+        <button data-later type="button" aria-label="将此颜色下移">下移</button>
+        <button data-remove-color type="button" aria-label="移除此颜色">移除</button>
+      </div>
+    </div>
+  </template>
+  <template id="cubism-controller-item">
+    <fieldset class="spine-event-fields">
+      <legend>设置项</legend>
+      <div class="fields">
+        <label>名称<input name="itemName" required></label>
+        <label>显示名称<input name="itemText"></label>
+        <label><span data-target-label></span><textarea name="targetIds" rows="2" required></textarea></label>
+        <label data-value-label><span></span><input name="initialValue" type="number" step="any" required></label>
+        <label data-color-label hidden>初始颜色<input name="initialColor" type="color" disabled></label>
+        <label class="flag"><input name="itemHidden" type="checkbox">在播放器隐藏</label>
+      </div>
+      <div data-keys-section hidden>
+        <div class="actions slot-color-toolbar">
+          <span>参数预设</span><button data-add-key type="button">添加预设</button>
+        </div>
+        <div data-keys></div>
+      </div>
+      <div class="actions form-actions"><button data-remove-item type="button">移除设置项</button></div>
+    </fieldset>
+  </template>
+  <template id="cubism-key-value">
+    <div class="fields slot-color-choice">
+      <label>预设名称<input name="keyName" required></label>
+      <label>参数值<input name="keyValue" type="number" step="any" required></label>
+      <div class="actions">
+        <button data-use-key type="button">设为初始</button>
+        <button data-earlier type="button" aria-label="将此预设上移">上移</button>
+        <button data-later type="button" aria-label="将此预设下移">下移</button>
+        <button data-remove-key type="button" aria-label="移除此预设">移除</button>
+      </div>
+    </div>
+  </template>
+  <template id="cubism-loop-item">
+    <fieldset class="spine-event-fields cubism-parameter-item">
+      <legend>循环项</legend>
+      <div class="fields">
+        <label>名称<input name="Name"></label>
+        <label>参数 ID（每行一个）<textarea name="targets" rows="2" required></textarea></label>
+        <label>循环类型
+          <select name="Type">
+            <option value="0">线性</option>
+            <option value="1">正弦</option>
+            <option value="2">随机</option>
+            <option value="3">线性往返</option>
+            <option value="4">反向线性</option>
+            <option value="5">反向往返</option>
+          </select>
+        </label>
+        <label>循环时长（毫秒）<input name="Duration" type="number" min="1" max="2147483647" step="1" required></label>
+        <label>最小值<input name="MinValue" type="number" step="any" placeholder="模型最小值"></label>
+        <label>最大值<input name="MaxValue" type="number" step="any" placeholder="模型最大值"></label>
+        <label>最短间隔（毫秒）<input name="MinInterval" type="number" min="0" max="2147483647" step="1" placeholder="0"></label>
+        <label>最长间隔（毫秒）<input name="MaxInterval" type="number" min="0" max="2147483647" step="1" placeholder="0"></label>
+        <label>混合方式
+          <select name="BlendMode">
+            <option value="0">覆盖</option>
+            <option value="1">相加</option>
+            <option value="2">相乘</option>
+          </select>
+        </label>
+        <label>权重<input name="Weight" type="number" min="0" max="1" step="any"></label>
+        <label class="flag"><input name="Enabled" type="checkbox">启用此项</label>
+        <label class="flag"><input name="TimeSync" type="checkbox">同步时间</label>
+      </div>
+      <div class="actions form-actions">
+        <button data-earlier type="button" aria-label="将此循环项上移">上移</button>
+        <button data-later type="button" aria-label="将此循环项下移">下移</button>
+        <button data-remove-item type="button">移除设置项</button>
+      </div>
+    </fieldset>
+  </template>
+  <template id="cubism-drag-item">
+    <fieldset class="spine-event-fields cubism-parameter-item">
+      <legend>拖动项</legend>
+      <div class="fields">
+        <label>名称<input name="Name"></label>
+        <label>参数 ID<input name="Id" required></label>
+        <label>触控区<input name="HitArea" list="cubism-touch-areas" placeholder="留空时沿用名称"></label>
+        <label>交互类型
+          <select name="Type">
+            <option value="0">拖动</option>
+            <option value="1">抚摸</option>
+          </select>
+        </label>
+        <label>方向<select name="Axis"><option value="0">水平</option><option value="1">垂直</option></select></label>
+        <label>变化系数<input name="Factor" type="number" step="any" required></label>
+        <label>最小值<input name="MinValue" type="number" step="any" placeholder="模型最小值"></label>
+        <label>最大值<input name="MaxValue" type="number" step="any" placeholder="模型最大值"></label>
+        <label>权重<input name="Weight" type="number" min="0" max="1" step="any"></label>
+        <label>恢复时长（毫秒）<input name="Release" type="number" min="-1" max="2147483647" step="1" placeholder="100"></label>
+        <label>恢复曲线
+          <select name="ReleaseType">
+            <option value="0">线性</option><option value="1">减速</option>
+            <option value="2">加速</option><option value="3">缓入缓出</option>
+          </select>
+        </label>
+        <label class="flag"><input name="Enabled" type="checkbox">启用此项</label>
+        <label class="flag"><input name="LockParam" type="checkbox">松手保留</label>
+        <label class="flag"><input name="LowPriority" type="checkbox">在物理之前更新</label>
+        <label>开始事件<input name="BeginMtn" placeholder="动作组或组:事件"></label>
+        <label>结束事件<input name="EndMtn" placeholder="动作组或组:事件"></label>
+        <label>最小值事件<input name="MinMtn" placeholder="动作组或组:事件"></label>
+        <label>最大值事件<input name="MaxMtn" placeholder="动作组或组:事件"></label>
+      </div>
+      <div class="actions form-actions">
+        <button data-earlier type="button" aria-label="将此拖动项上移">上移</button>
+        <button data-later type="button" aria-label="将此拖动项下移">下移</button>
+        <button data-remove-item type="button">移除设置项</button>
+      </div>
+    </fieldset>
+  </template>
+  <template id="cubism-trigger-item">
+    <fieldset class="spine-event-fields cubism-parameter-item">
+      <legend>参数触发项</legend>
+      <div class="fields">
+        <label>名称<input name="Name"></label>
+        <label>参数 ID<input name="Id" required></label>
+      </div>
+      <div class="actions slot-color-toolbar cubism-trigger-toolbar">
+        <span>触发阈值</span><button data-add-threshold type="button">添加阈值</button>
+      </div>
+      <div class="slot-setting-items" data-thresholds></div>
+      <div class="actions form-actions">
+        <button data-earlier type="button" aria-label="将此参数触发项上移">上移</button>
+        <button data-later type="button" aria-label="将此参数触发项下移">下移</button>
+        <button data-remove-item type="button">移除设置项</button>
+      </div>
+    </fieldset>
+  </template>
+  <template id="cubism-trigger-threshold">
+    <div class="fields choice-row cubism-trigger-threshold">
+      <label>阈值<input name="Value" type="number" step="any" required></label>
+      <label>穿越方向
+        <select name="Direction" required>
+          <option value="0">正向</option>
+          <option value="1">反向</option>
+          <option value="2">双向</option>
+        </select>
+      </label>
+      <label>触发动作<input name="Motion" placeholder="动作组或组:事件" required></label>
+      <button data-remove-threshold type="button" aria-label="移除此阈值">移除</button>
+    </div>
+  </template>
+  <template id="cubism-area-trigger-item">
+    <fieldset class="spine-event-fields cubism-parameter-item">
+      <legend>区域触发项</legend>
+      <div class="fields">
+        <label>名称<input name="Name"></label>
+        <label>目标区域<input name="TargetArea" list="cubism-touch-areas" required></label>
+        <label>进入动作<input name="EnterMtn" placeholder="动作组或组:事件"></label>
+        <label>离开动作<input name="ExitMtn" placeholder="动作组或组:事件"></label>
+        <label class="wide">触发区域（每行一个）<textarea name="TriggerAreas" rows="3" required></textarea></label>
+      </div>
+      <div class="actions form-actions">
+        <button data-earlier type="button" aria-label="将此区域触发项上移">上移</button>
+        <button data-later type="button" aria-label="将此区域触发项下移">下移</button>
+        <button data-remove-item type="button">移除设置项</button>
+      </div>
+    </fieldset>
+  </template>
+  <dialog id="metadata"><header><b>角色包信息</b><button id="close-info">关闭</button></header><pre id="metadata-content"></pre></dialog>
+</body>
+</html>
